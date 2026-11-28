@@ -1,16 +1,23 @@
 name: Snapshot
 
 # Keeps one job running that publishes a fresh snapshot.json to the data branch every minute.
-# Each run loops for ~5h40m (GitHub caps jobs at 6h). The schedule only exists to start the
-# next run: with the concurrency group below, a scheduled run waits while one is looping and
-# starts as soon as it ends. Start it the first time with "Run workflow".
+# Each run loops for ~5h40m (GitHub caps jobs at 6h). Five minutes before it ends, the run
+# dispatches its own successor; the concurrency group holds that run until this one exits,
+# so the hand-off gap is just runner start-up. The schedule is only a fallback for when the
+# chain breaks (its ticks are often hours late). Start it the first time with "Run workflow".
 on:
   schedule:
     - cron: "*/15 * * * *"
   workflow_dispatch:
+    inputs:
+      stalls:
+        description: "Stalled runs in a row (set by the loop; leave at 0)"
+        required: false
+        default: "0"
 
 permissions:
   contents: write
+  actions: write
 
 concurrency:
   group: snapshot-loop
@@ -31,3 +38,5 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           LOOP_MINUTES: "340"
+          NEXT_WORKFLOW: snapshot.yml
+          STALLS: ${{ inputs.stalls || '0' }}

@@ -99,7 +99,7 @@ GitHub Pages cannot run server code, and Roblox's API blocks direct browser requ
 the Pages build reads a snapshot instead:
 
 ```
-Snapshot workflow (always running, 1 run ≈ 5h40m, restarted by schedule)
+Snapshot workflow (always running, 1 run ≈ 5h40m, each run dispatches the next)
   every 60 s: Roblox page 1 (fewest + most players) + one page 2, ≤3 calls/min
   └─► force-pushes snapshot.json to the `data` branch (always a single commit)
 
@@ -114,7 +114,7 @@ Workflows in `.github/workflows/`:
 | Workflow | Trigger | What it does |
 | --- | --- | --- |
 | `pages.yml` | push to `main`, manual | Static export (`STATIC_EXPORT=1`, `NEXT_PUBLIC_DATA_SOURCE=snapshot`), removes the API route, deploys to Pages |
-| `snapshot.yml` | manual (first start), every 15 min (restart) | Loops for ~5h40m, publishing `snapshot.json` every minute |
+| `snapshot.yml` | manual (first start), self-dispatch (hand-off), every 15 min (fallback) | Loops for ~5h40m, publishing `snapshot.json` every minute, then hands off to the run it queued |
 | `refresh.yml` | manual only | Publishes one snapshot immediately (`gh workflow run refresh.yml`) |
 
 Data on screen is usually 1-2 minutes old (a snapshot each minute, plus up to 60 s of
@@ -129,8 +129,12 @@ Things to know:
 - **GitHub Actions terms.** A permanently looping job is a grey area under GitHub's
   Actions terms (which exclude using runners as general serverless compute). If GitHub
   objects, disable `snapshot.yml` and rely on `refresh.yml` or a 5-minute cron instead.
-- GitHub never starts a scheduled run more often than every 5 minutes, and scheduled runs
-  are often late. The loop design means only the first start depends on that.
+- Scheduled runs are unreliable: in practice the 15-minute cron fired only every few hours,
+  leaving 1-6 hour gaps between loops. So each loop dispatches its successor 5 minutes before
+  it ends (`workflow_dispatch` is one of the events `GITHUB_TOKEN` may trigger; the
+  concurrency group holds it until the loop exits). A loop that gets no Roblox data for
+  10 minutes hands off early to a new runner, up to 3 times in a row, after which the
+  schedule restarts it.
 - In public repos, scheduled workflows are switched off after 60 days without repository
   activity. Re-enable them from the Actions tab if that happens.
 - Snapshot mode stores 2 pages per order (up to ~400 servers). The status bar says when

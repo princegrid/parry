@@ -5,8 +5,14 @@
  *   node scripts/snapshot.mjs            one snapshot, then exit (manual refresh)
  *   node scripts/snapshot.mjs --loop     one snapshot per minute until LOOP_MINUTES elapse
  *
- * Env: GITHUB_TOKEN (contents:write), GITHUB_REPOSITORY (owner/repo),
- *      DATA_BRANCH (default "data"), LOOP_MINUTES (default 340).
+ * Env: GITHUB_TOKEN (contents:write, actions:write), GITHUB_REPOSITORY (owner/repo),
+ *      DATA_BRANCH (default "data"), LOOP_MINUTES (default 340),
+ *      NEXT_WORKFLOW (loop only: workflow file to dispatch as the next run, e.g. snapshot.yml).
+ *
+ * GitHub's scheduler cannot be relied on to start the next run (ticks are often hours
+ * late), so a loop queues its own successor shortly before it ends. The concurrency group
+ * holds that run until this one exits. It also hands off early if Roblox has answered
+ * nothing for STALL_MINUTES, so a runner whose IP is blocked does not sit on the slot.
  *
  * Roblox allows about 3 calls a minute per IP, so each minute fetches page 1 of both
  * orders plus page 2 of one order (alternating). The branch keeps a single commit that
@@ -29,6 +35,12 @@ const loopMinutes = Number(process.env.LOOP_MINUTES ?? 340);
 const branch = process.env.DATA_BRANCH ?? "data";
 const repo = process.env.GITHUB_REPOSITORY;
 const token = process.env.GITHUB_TOKEN;
+const nextWorkflow = process.env.NEXT_WORKFLOW;
+const ref = process.env.GITHUB_REF_NAME ?? "main";
+const stalls = Number(process.env.STALLS) || 0; // stalled runs in a row before this one
+const HANDOFF_MS = 5 * 60_000; // queue the successor this long before the deadline
+const STALL_MS = 10 * 60_000; // hand off early after this long without a Roblox answer
+const MAX_STALLS = 3; // then stop chaining and leave the restart to the schedule
 if (!repo || !token) throw new Error("GITHUB_REPOSITORY and GITHUB_TOKEN are required");
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -115,10 +127,15 @@ const state = {
 };
 
 /** Updates page `index` of `sort`. Page 2+ needs the cursor from the page before it. */
+let lastFreshAt = Date.now();
+let gotData = false;
+
 async function refresh(sort, index) {
   if (index > 0 && !state[sort].cursors[index - 1]) return;
   const result = await fetchPage(sort, index === 0 ? null : state[sort].cursors[index - 1]);
   if (!result) return;
+  lastFreshAt = Date.now();
+  gotData = true;
   state[sort].pages[index] = result.page;
   state[sort].cursors[index] = result.cursor;
   if (!result.cursor) {
@@ -185,6 +202,40 @@ function seedFromBranch() {
   }
 }
 
+/* ---------------- hand-off ---------------- */
+
+let handedOff = false;
+
+/** Queues the next loop run. workflow_dispatch is one of the events GITHUB_TOKEN may trigger. */
+async function dispatchNext(reason, nextStalls) {
+  if (handedOff || !loop || !nextWorkflow) return;
+  handedOff = true;
+  try {
+    const response = await fetch(
+      `https://api.github.com/repos/${repo}/actions/workflows/${nextWorkflow}/dispatches`,
+      {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${token}`,
+          accept: "application/vnd.github+json",
+          "x-github-api-version": "2022-11-28",
+        },
+        body: JSON.stringify({ ref, inputs: { stalls: String(nextStalls) } }),
+        signal: AbortSignal.timeout(15_000),
+      },
+    );
+    if (response.status === 204) {
+      log(`queued the next run (${reason})`);
+    } else {
+      handedOff = false; // try again next minute
+      log(`could not queue the next run: HTTP ${response.status} ${await response.text()}`);
+    }
+  } catch (error) {
+    handedOff = false;
+    log(`could not queue the next run: ${error.message}`);
+  }
+}
+
 /* ---------------- run ---------------- */
 
 setupRepo();
@@ -213,6 +264,17 @@ do {
   }
   minute++;
   if (!loop) break;
+  if (Date.now() - lastFreshAt > STALL_MS) {
+    const nextStalls = gotData ? 1 : stalls + 1;
+    if (nextStalls > MAX_STALLS) {
+      log(`no Roblox data on ${MAX_STALLS} runners in a row; stopping until the schedule restarts the loop`);
+      break;
+    }
+    log(`no Roblox data for ${Math.round((Date.now() - lastFreshAt) / 60_000)} min; handing off to a new runner`);
+    await dispatchNext("stalled", nextStalls);
+    if (handedOff) break;
+  }
+  if (Date.now() > deadline - HANDOFF_MS) await dispatchNext("deadline", 0);
   const rest = 60_000 - (Date.now() - started);
   if (rest > 0) await sleep(rest);
 } while (Date.now() < deadline);
